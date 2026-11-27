@@ -1,0 +1,1 @@
+927bd894e252042ff26a3a01fdbb8fafa85f2d4d886b1cd7a726d5c0fb9b64cf  Boiler_ESP32C3_V4_08.bin
