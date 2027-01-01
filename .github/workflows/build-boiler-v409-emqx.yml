@@ -1,0 +1,121 @@
+name: Build targeted Boiler v4.09 EMQX migration
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/build-boiler-v409-emqx.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: boiler-v409-emqx
+  cancel-in-progress: false
+jobs:
+  firmware:
+    if: github.repository == 'ApostolosGit/ESP32-OTA.bin' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout pinned source
+        uses: actions/checkout@v4
+        with:
+          repository: ApostolosGit/ESP32
+          ref: 0311fec11a325e09ae8a90e4c59fffff668fb8fe
+          path: firmware-source
+          persist-credentials: false
+      - name: Validate targeted migration source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C firmware-source rev-parse HEAD)" = "0311fec11a325e09ae8a90e4c59fffff668fb8fe"
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('firmware-source/Boiler/Boiler_ESP32C3_V4_09/Boiler_ESP32C3_V4_09.ino').read_text()
+          for marker in ('#define VERSION "4.09"', '#define PLATFORM_VERSION "1.10"',
+                         '#define OLED_TYPE 2', '#define OTA_PROTOCOL_VERSION 2',
+                         '#define OTA_PROFILE_PREFIX "esp32c3-boiler-4ds18b20"',
+                         'static const uint8_t btPins[4] = {5, 6, 7, 21}',
+                         'l18866b5.aka.eu-central-1.emqxsl.com',
+                         '0x3C,0x0F,0x02,0xA3,0xB6,0x38',
+                         'return isEmqxMigrationUnit() ? MQTT_BROKER_HOST : MQTT_LEGACY_BROKER_HOST;',
+                         'MQTT_LEGACY_BROKER_HOST',
+                         'mqttNet.useBuiltinCACertBundle()', 'mqttClient.setServer(mqttHost, mqttPort)',
+                         'copyOptionalCredentialField(mqttPassword, sizeof(mqttPassword), rec.mqttPassword)',
+                         'retryAlternateMqttBroker();'):
+              assert marker in s, marker
+          assert s.count('void setup()') == s.count('void loop()') == 1
+          assert 'setInsecure(' not in s
+          print('Pinned profile, offline fallback, unchanged credentials and CA trust verified')
+          PY
+      - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.5.1"
+      - name: Install ESP32 core and libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.12
+          arduino-cli lib update-index
+          arduino-cli lib install "PubSubClient@2.8"
+          arduino-cli lib install "U8g2"
+          arduino-cli lib install "OneWire@2.3.8"
+          arduino-cli lib install "DallasTemperature"
+      - name: Compile v4.09 APP-only with the v4.08 build configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashFreq=40,FlashMode=dio,FlashSize=4M,PartitionScheme=min_spiffs,DebugLevel=none" --jobs 2 --output-dir build firmware-source/Boiler/Boiler_ESP32C3_V4_09
+          test -s build/Boiler_ESP32C3_V4_09.ino.bin
+      - name: Verify and publish the target-specific APP and manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, struct
+          src=Path('build/Boiler_ESP32C3_V4_09.ino.bin')
+          dst=Path('Boiler_ESP32C3_V4_09.bin')
+          manifest_path=Path('manifest-boiler-emqx-3C0F02A3B638.txt')
+          data=src.read_bytes()
+          assert len(data) > 100000 and len(data) < 0x1e0000 and data[0] == 0xe9
+          assert struct.unpack_from('<H',data,12)[0] == 5, 'Not an ESP32-C3 app header'
+          assert len(data) > 36 and data[32:36] == bytes.fromhex('3254cdab'), 'Missing APP descriptor'
+          md5=hashlib.md5(data).hexdigest()
+          sha=hashlib.sha256(data).hexdigest()
+          manifest='\n'.join([
+             'version=4.09','file='+dst.name,'size='+str(len(data)),'md5='+md5,
+             'meter=BOILER','oled=SSD1309','application=boiler','platform_version=1.10',
+             'driver=4xDS18B20','profile=esp32c3-boiler-4ds18b20-ssd1309','ota_protocol=2',
+             'target_device=boiler-3C0F02A3B638','from_version=4.08',
+             'broker=l18866b5.aka.eu-central-1.emqxsl.com','status=TARGETED_EMQX_MIGRATION',
+             'hardware_validation=COMPILED_NOT_HARDWARE_TESTED','platform=ESP32-C3',
+             'source_commit=0311fec11a325e09ae8a90e4c59fffff668fb8fe','sha256='+sha,'release=boiler-v4.09-emqx-migration'
+          ])+'\n'
+          if dst.exists() or manifest_path.exists():
+              assert dst.exists() and manifest_path.exists() and dst.read_bytes()==data and manifest_path.read_text()==manifest, 'Refusing to overwrite migration image'
+          dst.write_bytes(data)
+          manifest_path.write_text(manifest)
+          Path('Boiler_ESP32C3_V4_09_SHA256SUMS.txt').write_text(sha+'  '+dst.name+'\n')
+          print('TARGETED: '+dst.name+' size='+str(len(data))+' md5='+md5+' sha256='+sha)
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Boiler_ESP32C3_V4_09.bin Boiler_ESP32C3_V4_09_SHA256SUMS.txt manifest-boiler-emqx-3C0F02A3B638.txt
+          git diff --cached --check
+          if ! git diff --cached --quiet; then
+            git commit -m "release: targeted Boiler v4.09 EMQX migration (standard manifest unchanged)"
+            git push
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Boiler_v409_targeted_EMQX_APP_OTA
+          path: |
+            Boiler_ESP32C3_V4_09.bin
+            Boiler_ESP32C3_V4_09_SHA256SUMS.txt
+            manifest-boiler-emqx-3C0F02A3B638.txt
+          if-no-files-found: error
+          retention-days: 90
