@@ -1,0 +1,128 @@
+name: Build targeted Display2.8 ver0.16 EMQX app-only OTA
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/display28-emqx-v016.yml"
+      - "migration/Display28_EMQX/Display28_EMQX.ino"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: display28-emqx-v016
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ApostolosGit/ESP32
+          ref: 31d42ccc4246dfbd7aa96e17bef12e7a3a2e3caa
+          path: original
+          persist-credentials: false
+      - name: Verify unchanged original OTA, NVS and profile; get verified EMQX trust root
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C original hash-object Display2.8/Display2.8.ino)" = "0d5e52281915207eecbafe814cd3d2d6ae18bd5a"
+          python3 - <<'PY'
+          from pathlib import Path
+          o=Path('original/Display2.8/Display2.8.ino').read_text()
+          s=Path('migration/Display28_EMQX/Display28_EMQX.ino').read_text()
+          def section(x,a,b):
+              p=x.index(a); return x[p:x.index(b,p)]
+          for a,b in [('bool approvedDisplayOtaUrl(', '// Decode every subscribed topic'),
+                      ('void readConfig() {','// Device firmware responds'),
+                      ('  webServer.on("/save",HTTP_POST','  webServer.on("/restart-esp",HTTP_GET')]:
+              assert section(o,a,b)==section(s,a,b),a
+          assert '#define FW_VERSION "ver0.16"' in s
+          assert '0x6c5c3314UL' in s and 'l18866b5.aka.eu-central-1.emqxsl.com' in s
+          assert 'tls.setCACert(activeMqttBroker==EMQX_BROKER?EMQX_ROOT_CA:LE_ROOT_CA)' in s
+          assert s.count('setInsecure(')==o.count('setInsecure(')
+          PY
+          mkdir -p .display28-build/src
+          cp original/Display2.8/*.h .display28-build/src/
+          cp migration/Display28_EMQX/Display28_EMQX.ino .display28-build/src/main.cpp
+          HOST=l18866b5.aka.eu-central-1.emqxsl.com
+          timeout 45 openssl s_client -connect "$HOST:8883" -servername "$HOST" -showcerts -verify_hostname "$HOST" -verify_return_error -CAfile /etc/ssl/certs/ca-certificates.crt </dev/null > /tmp/emqx-chain.txt 2>/tmp/emqx-tls.log
+          python3 - <<'PY'
+          from pathlib import Path
+          import re,subprocess
+          certs=lambda t: re.findall(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----',t,re.S)
+          chain=certs(Path('/tmp/emqx-chain.txt').read_text())
+          assert chain,'No server certificate'
+          Path('/tmp/emqx-leaf.pem').write_text(chain[0]+'\n')
+          Path('/tmp/emqx-intermediates.pem').write_text('\n'.join(chain[1:])+'\n')
+          base=['openssl','verify','-no-CAfile','-no-CApath','-no-CAstore','-purpose','sslserver','-verify_hostname','l18866b5.aka.eu-central-1.emqxsl.com']
+          if len(chain)>1: base+=['-untrusted','/tmp/emqx-intermediates.pem']
+          root=None
+          for ca in certs(Path('/etc/ssl/certs/ca-certificates.crt').read_text()):
+              Path('/tmp/emqx-root.pem').write_text(ca+'\n')
+              p=subprocess.run(base+['-trusted','/tmp/emqx-root.pem','/tmp/emqx-leaf.pem'],capture_output=True)
+              if p.returncode==0: root=ca;break
+          assert root,'No trusted CA validates the EMQX certificate and hostname'
+          print(subprocess.check_output(['openssl','x509','-in','/tmp/emqx-root.pem','-noout','-subject','-fingerprint','-sha256']).decode())
+          output='#pragma once\nstatic const char EMQX_ROOT_CA[] PROGMEM = R"CA('+root+'\n)CA";\n'
+          Path('.display28-build/src/EMQX_CA.h').write_text(output)
+          Path('migration/Display28_EMQX/EMQX_CA.h').write_text(output)
+          PY
+      - name: Install original PlatformIO toolchain
+        run: |
+          python3 -m venv .build-venv
+          .build-venv/bin/pip install --upgrade pip
+          .build-venv/bin/pip install platformio esptool==4.8.1
+          cat > .display28-build/platformio.ini <<'EOF'
+          [env:esp32dev]
+          platform = espressif32@6.10.0
+          board = esp32dev
+          framework = arduino
+          board_build.flash_mode = dio
+          board_build.flash_size = 4MB
+          monitor_speed = 115200
+          lib_deps =
+            moononournation/GFX Library for Arduino@1.4.9
+            paulstoffregen/XPT2046_Touchscreen
+            knolleary/PubSubClient@2.8
+            bblanchon/ArduinoJson@6.21.5
+          EOF
+      - name: Compile app-only OTA and generate dedicated manifest
+        run: |
+          set -euo pipefail
+          .build-venv/bin/pio run -d .display28-build
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          b=Path('.display28-build/.pio/build/esp32dev/firmware.bin').read_bytes()
+          f=Path('Display2.8-ver0.16-app-only.bin')
+          p=Path('manifest-display28-emqx-6c5c3314.txt')
+          assert b[:1]==b'\xe9' and 100000<len(b)<=1310720, "Invalid ESP32 OTA app or exceeds default app partition"
+          m='\n'.join(['version=ver0.16','file='+f.name,'size='+str(len(b)),'md5='+hashlib.md5(b).hexdigest(),
+              'sha256='+hashlib.sha256(b).hexdigest(),'source_sha256='+hashlib.sha256(Path('migration/Display28_EMQX/Display28_EMQX.ino').read_bytes()).hexdigest(),
+              'meter=DISPLAY28','application=display28','driver=ST7789-XPT2046','oled=NONE','platform_version=1.06',
+              'ota_protocol=2','profile=esp32-display28-st7789','target_device=display28-6c5c3314','from_version=ver0.15',
+              'broker=l18866b5.aka.eu-central-1.emqxsl.com','mqtt_port=8883','channel=MIGRATION_CANDIDATE','hardware_validation=UNVERIFIED'])+'\n'
+          if f.exists() or p.exists(): assert f.exists() and p.exists() and f.read_bytes()==b and p.read_text()==m
+          f.write_bytes(b);p.write_text(m);print(m)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Display28-ver016-EMQX-app-only
+          path: |
+            Display2.8-ver0.16-app-only.bin
+            manifest-display28-emqx-6c5c3314.txt
+      - name: Publish only target image, manifest and validated CA (legacy firmware main URL allowlist)
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Display2.8-ver0.16-app-only.bin manifest-display28-emqx-6c5c3314.txt migration/Display28_EMQX/EMQX_CA.h
+          git diff --cached --check
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish targeted Display2.8 ver0.16 EMQX OTA (standard manifest unchanged)"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
